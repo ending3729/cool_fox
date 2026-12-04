@@ -3162,6 +3162,10 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        if self.place.is_some() {
+            list.keep_in_place_access(self, crate::host::late().then_some((address as usize, len as usize)), false);
+            return;
+        }
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -3227,11 +3231,15 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
-        // compare, nothing to copy back, and no wait on its account.
-        // shortcut: another host copy of the same bytes (a title buffer
-        // inside this one with a copy of its own, a texture in it) is not
-        // told: the card's writes are not seen by write watching.
+        // compare, nothing to copy back. Under `VICTORY_LATE_WAIT` /
+        // `VICTORY_RELAY`, record the written span on the list so later CPU
+        // reads/writes wait for this flight's fence if they overlap.
         if self.place.is_some() {
+            list.keep_in_place_access(
+                self,
+                crate::host::late().then(|| (address as usize, len.min(self.left(address)) as usize)),
+                true,
+            );
             return;
         }
         // Write-combined title memory, which the title's CPU does not read

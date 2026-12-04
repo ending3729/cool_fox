@@ -220,6 +220,8 @@ enum Does {
     Fill { src: usize, len: usize, asked: bool, to: bool },
     /// Another read on the CPU (a texture, vertices expanded).
     Read { from: usize, to: usize, asked: bool },
+    /// An in-place GPU read or write on one of `runs` (executes on the card after `own.list()`).
+    InPlace { from: usize, to: usize, asked: bool, write: bool },
     /// A refresh of a host copy (named by its address).
     Refresh { shadow: usize, from: usize, to: usize },
     /// A copy that its list does on the card ([`place`]).
@@ -273,6 +275,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
+            Does::InPlace { asked: true, .. } => return Err("an in-place buffer accesses what flights write"),
             Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
             _ => {}
         }
@@ -309,6 +312,16 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             {
                 more.push(i);
             }
+        }
+    }
+    // `own.list()` runs on the card ahead of every submitted list in `runs`:
+    // hoisting a copy whose source (vs in-place write) or destination overlaps
+    // an in-place GPU access in any list would invert GPU execution order.
+    for d in does {
+        if let Does::InPlace { from, to, write, .. } = *d
+            && (touched(&written, (from, to)) || (write && touched(&read, (from, to))))
+        {
+            return Err("an in-place buffer accesses what a copy moves");
         }
     }
     // A copy at its place in a list comes after what is done in front of all
@@ -422,11 +435,11 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 /// address-space lock (which the title's page mapping waits for too).
 struct Lists {
     does: Vec<Does>,
-    steps: Vec<(usize, usize)>,
+    steps: Vec<(usize, Option<usize>)>,
 }
 
 thread_local! {
-    static KEPT_LISTS: std::cell::Cell<(Vec<Does>, Vec<(usize, usize)>)> = const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+    static KEPT_LISTS: std::cell::Cell<(Vec<Does>, Vec<(usize, Option<usize>)>)> = const { std::cell::Cell::new((Vec::new(), Vec::new())) };
 }
 
 impl Drop for Lists {
@@ -445,7 +458,9 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> Lists {
     // `steps`: which step each is. One list's lock at a time: a submission
     // may name a list twice.
     for list in runs {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+        let list_ptr = std::ptr::from_ref::<HostList>(list) as usize;
+        let deferred = list.deferred();
+        for (i, step) in deferred.copies.iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -482,7 +497,18 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> Lists {
                 Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
-            steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            steps.push((list_ptr, Some(i)));
+        }
+        for (write, ranges) in [(false, &deferred.inplace_reads), (true, &deferred.inplace_writes)] {
+            for &(from, to) in ranges {
+                does.push(Does::InPlace {
+                    from,
+                    to,
+                    asked: touches(written, from, to),
+                    write,
+                });
+                steps.push((list_ptr, None));
+            }
         }
     }
     Lists { does, steps }
@@ -539,9 +565,10 @@ type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefau
 
 /// Where the bytes of the fill that is `step` (its list by address, its place
 /// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
+fn fill_to(runs: &[&HostList], step: (usize, Option<usize>)) -> Option<FillTo> {
+    let index = step.1?;
     let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
+    match list.deferred().copies.get(index)? {
         Step::Fill(_, _, _, to) => to.clone(),
         _ => None,
     }
@@ -898,7 +925,7 @@ impl Host {
         spent.end();
         Ok(Some(Taken {
             own,
-            steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
+            steps: chosen.iter().filter_map(|&(i, _)| steps[i].1.map(|step| (steps[i].0, step))).collect(),
             copied,
         }))
     }
@@ -1371,5 +1398,31 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+
+    #[test]
+    fn inplace_access_prevents_hoisting_conflicting_copies_and_asked_flights() {
+        // Flight-blocked in-place read/write refuses card_steps immediately.
+        assert!(plan(&[Does::InPlace { from: 0x1000, to: 0x2000, asked: true, write: false }], 2, true, &mut None).is_err());
+        // L0 accesses [0x1000, 0x2000) in place; L1 has an asked Copy writing to [0x1000, 0x2000):
+        // must NOT hoist L1's Copy into `own.list()` ahead of L0.
+        let hoist_write = [
+            Does::InPlace { from: 0x1000, to: 0x2000, asked: false, write: false },
+            copy(0x1000, 0x8000, 0x400, true),
+        ];
+        assert!(plan(&hoist_write, 2, true, &mut None).is_err());
+        // L0 writes [0x1000, 0x2000) in place; L1 has an asked Copy reading from [0x1000, 0x2000):
+        // must NOT hoist L1's Copy ahead of L0's in-place write.
+        let hoist_read_after_write = [
+            Does::InPlace { from: 0x1000, to: 0x2000, asked: false, write: true },
+            copy(0x8000, 0x1000, 0x400, true),
+        ];
+        assert!(plan(&hoist_read_after_write, 2, true, &mut None).is_err());
+        // Disjoint Copy is allowed alongside Does::InPlace, and RAR (Copy reading what L0 reads in-place) is allowed.
+        let rar = [
+            Does::InPlace { from: 0x1000, to: 0x2000, asked: false, write: false },
+            copy(0x8000, 0x1000, 0x400, true),
+        ];
+        assert_eq!(planned(&rar), vec![(1, 0)]);
     }
 }

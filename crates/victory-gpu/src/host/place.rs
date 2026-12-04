@@ -87,6 +87,17 @@ impl Placed {
         self.from.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn for_test(dst: usize, src: usize, len: usize, shadow: std::sync::Arc<Shadow>, from_upload: bool) -> Self {
+        Self {
+            dst,
+            src,
+            len,
+            shadow,
+            from: from_upload.then_some(1),
+        }
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);

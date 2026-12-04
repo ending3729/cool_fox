@@ -2949,6 +2949,73 @@ enum Step {
     Placed(place::Placed),
 }
 
+struct CpuAccess {
+    read: Option<(usize, usize)>,
+    write: Option<(usize, usize)>,
+    arbitrary: bool,
+}
+
+impl Step {
+    fn cpu_access(&self) -> CpuAccess {
+        match self {
+            &Step::Copy(dst, src, len) if len > 0 => CpuAccess {
+                read: Some((src, src.saturating_add(len))),
+                write: Some((dst, dst.saturating_add(len))),
+                arbitrary: false,
+            },
+            &Step::Fill(_, src, len, _) if len > 0 => CpuAccess {
+                read: Some((src, src.saturating_add(len))),
+                write: None,
+                arbitrary: false,
+            },
+            Step::Texture(staging) | Step::TextureReady(staging) => {
+                let (at, len) = staging.memory();
+                CpuAccess {
+                    read: (len > 0).then(|| (at, at.saturating_add(len))),
+                    write: None,
+                    arbitrary: false,
+                }
+            }
+            &Step::Plane((at, len), _) if len > 0 => CpuAccess {
+                read: Some((at, at.saturating_add(len))),
+                write: None,
+                arbitrary: false,
+            },
+            &Step::Host(_, (from, to)) if from < to => CpuAccess {
+                read: Some((from, to)),
+                write: None,
+                arbitrary: false,
+            },
+            Step::Refresh(shadow, addr, len) if !shadow.in_place() && *len > 0 => CpuAccess {
+                read: Some((*addr, addr.saturating_add(*len))),
+                write: None,
+                arbitrary: false,
+            },
+            Step::Run(_) => CpuAccess {
+                read: None,
+                write: None,
+                arbitrary: true,
+            },
+            Step::Placed(p) if p.len > 0 => CpuAccess {
+                read: Some((p.src, p.src.saturating_add(p.len))),
+                write: Some((p.dst, p.dst.saturating_add(p.len))),
+                arbitrary: false,
+            },
+            Step::Copy(..)
+            | Step::Fill(..)
+            | Step::Plane(..)
+            | Step::Host(..)
+            | Step::Refresh(..)
+            | Step::Placed(..)
+            | Step::GpuWrite(..) => CpuAccess {
+                read: None,
+                write: None,
+                arbitrary: false,
+            },
+        }
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2995,6 +3062,15 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// Title-memory ranges read/written in-place (`crate::inplace` / `crate::port`)
+    /// when `late()` is enabled, tracked for fence hazard checks.
+    inplace_reads: Vec<(usize, usize)>,
+    inplace_writes: Vec<(usize, usize)>,
+    inplace_reads_set: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    inplace_writes_set: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// In-place `Shadow` objects referenced by this list, kept alive until reset.
+    inplace_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    inplace_kept: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The indirect scratch buffer (`HostList::indirect_args`, by its
     /// interface pointer) that a clamp in this recording left readable as
     /// indirect arguments; 0 if none. It stays readable until the next
@@ -3319,6 +3395,270 @@ mod relay_tests {
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
     }
+
+    #[test]
+    fn inplace_hazards_enforce_raw_waw_war_and_ignore_disjoint_flights() {
+        let mut hazards = super::InPlaceHazards::default();
+        // Flight 1 (fence 10): writes 0x1000..0x2000, reads 0x4000..0x5000.
+        hazards.record(10, vec![(0x1000, 0x2000)], vec![(0x4000, 0x5000)]);
+        // Flight 2 (fence 11): writes 0x8000..0x9000, reads 0xa000..0xb000.
+        hazards.record(11, vec![(0x8000, 0x9000)], vec![(0xa000, 0xb000)]);
+
+        // Disjoint CPU read & write: no wait needed.
+        assert_eq!(hazards.required_fence(9, &[(0x2000, 0x3000)], &[(0x5000, 0x6000)], false), None);
+        // CPU read overlapping Flight 1's write (RAW): waits only for fence 10.
+        assert_eq!(hazards.required_fence(9, &[(0x1800, 0x1900)], &[], false), Some(10));
+        // CPU write overlapping Flight 1's read (WAR): waits only for fence 10.
+        assert_eq!(hazards.required_fence(9, &[], &[(0x4200, 0x4300)], false), Some(10));
+        // CPU read overlapping Flight 1's read (RAR): no hazard.
+        assert_eq!(hazards.required_fence(9, &[(0x4200, 0x4300)], &[], false), None);
+        // CPU write overlapping Flight 2's write (WAW): waits for fence 11.
+        assert_eq!(hazards.required_fence(9, &[], &[(0x8100, 0x8200)], false), Some(11));
+        // Arbitrary Step::Run waits for the latest active fence.
+        assert_eq!(hazards.required_fence(9, &[], &[], true), Some(11));
+
+        // Once fence 10 completes, Flight 1 is pruned and its ranges no longer block.
+        hazards.prune(10);
+        assert_eq!(hazards.required_fence(10, &[(0x1800, 0x1900)], &[(0x4200, 0x4300)], false), None);
+        assert_eq!(hazards.required_fence(10, &[], &[(0x8100, 0x8200)], false), Some(11));
+        hazards.prune(11);
+        assert!(hazards.is_empty());
+    }
+
+    #[test]
+    fn blocked_by_catches_overlapping_inplace_reads_and_writes() {
+        let Some(host) = super::host() else { return };
+        let list = host.new_list().unwrap();
+        list.defer_in_place_read(0x2000, 0x1000);
+        list.defer_in_place_write(0x6000, 0x1000);
+
+        let runs = [&list];
+        assert_eq!(super::blocked_by(&[(0x1000, 0x2000)], &runs, false), None);
+        assert_eq!(super::blocked_by(&[(0x2800, 0x2900)], &runs, false), Some(super::WHY_READ));
+        assert_eq!(super::blocked_by(&[(0x6400, 0x6500)], &runs, false), Some(super::WHY_READ));
+    }
+
+    #[test]
+    fn inplace_writes_block_joinable_and_mark_late_met_unsure() {
+        let Some(host) = super::host() else { return };
+        let ahead = host.new_list().unwrap();
+        ahead.defer_in_place_write(0x2000, 0x1000);
+
+        let next_fill = host.new_list().unwrap();
+        next_fill.deferred().copies.push(super::Step::Fill(0x8000, 0x2400, 0x100, None));
+        assert!(!super::joinable(std::iter::once(&ahead), &[&next_fill]));
+
+        let next_host_overlap = host.new_list().unwrap();
+        next_host_overlap.deferred().copies.push(super::Step::Host(Box::new(|| {}), (0x2400, 0x2500)));
+        assert!(!super::joinable(std::iter::once(&ahead), &[&next_host_overlap]));
+
+        let next_host_disjoint = host.new_list().unwrap();
+        next_host_disjoint.deferred().copies.push(super::Step::Host(Box::new(|| {}), (0x4000, 0x4100)));
+        assert!(super::joinable(std::iter::once(&ahead), &[&next_host_disjoint]));
+
+        let next_disjoint = host.new_list().unwrap();
+        next_disjoint.deferred().copies.push(super::Step::Fill(0x8000, 0x4000, 0x100, None));
+        assert!(super::joinable(std::iter::once(&ahead), &[&next_disjoint]));
+
+        let wait_hit = crate::list::ValueWait::for_test(0x2400, 3, 1, true);
+        let wait_miss = crate::list::ValueWait::for_test(0x3000, 3, 1, true);
+        let mut local_line = super::Line::default();
+        assert_eq!(super::late_met_known_in(&local_line, &wait_hit), Some(false));
+        local_line.inplace.record(42, vec![(0x2000, 0x3000)], Vec::new());
+        assert_eq!(super::late_met_known_in(&local_line, &wait_hit), None);
+        assert_eq!(super::late_met_known_in(&local_line, &wait_miss), Some(false));
+
+        let adjacent = host.new_list().unwrap();
+        adjacent.defer_in_place_read(0x1000, 0x1000);
+        adjacent.defer_in_place_read(0x2000, 0x1000);
+        adjacent.close();
+        assert_eq!(adjacent.deferred().inplace_reads, vec![(0x1000, 0x3000)]);
+        drop(adjacent);
+    }
+
+    #[test]
+    fn joinable_blocks_placed_overlapping_inplace_reads_and_writes() {
+        let Some(host) = super::host() else { return };
+        let shadow = crate::shadow::Shadow::unbacked(0x9000, std::ptr::null_mut(), 0x1000, false);
+
+        let ahead_write = host.new_list().unwrap();
+        ahead_write.defer_in_place_write(0x2000, 0x1000);
+
+        let ahead_read = host.new_list().unwrap();
+        ahead_read.defer_in_place_read(0x5000, 0x1000);
+
+        // `Step::Placed` with `dst` overlapping `ahead`'s `inplace_writes` (WAW) -> blocked.
+        let placed_dst_write = host.new_list().unwrap();
+        placed_dst_write.deferred().copies.push(super::Step::Placed(super::place::Placed::for_test(
+            0x2400, 0x8000, 0x100, shadow.clone(), false,
+        )));
+        assert!(!super::joinable(std::iter::once(&ahead_write), &[&placed_dst_write]));
+
+        // `Step::Placed` with `src` overlapping `ahead`'s `inplace_writes` (RAW) -> blocked even without `from_upload`.
+        let placed_src_write = host.new_list().unwrap();
+        placed_src_write.deferred().copies.push(super::Step::Placed(super::place::Placed::for_test(
+            0x8000, 0x2400, 0x100, shadow.clone(), false,
+        )));
+        assert!(!super::joinable(std::iter::once(&ahead_write), &[&placed_src_write]));
+
+        // `Step::Placed` with `dst` overlapping `ahead`'s `inplace_reads` (WAR) -> blocked.
+        let placed_dst_read = host.new_list().unwrap();
+        placed_dst_read.deferred().copies.push(super::Step::Placed(super::place::Placed::for_test(
+            0x5400, 0x8000, 0x100, shadow.clone(), true,
+        )));
+        assert!(!super::joinable(std::iter::once(&ahead_read), &[&placed_dst_read]));
+
+        // `Step::Placed` with `src` overlapping `ahead`'s `inplace_reads` (RAR) -> allowed when `dst` is disjoint.
+        let placed_src_read = host.new_list().unwrap();
+        placed_src_read.deferred().copies.push(super::Step::Placed(super::place::Placed::for_test(
+            0x9000, 0x5400, 0x100, shadow, true,
+        )));
+        assert!(super::joinable(std::iter::once(&ahead_read), &[&placed_src_read]));
+    }
+
+    #[test]
+    fn collect_cpu_accesses_tracks_steps_and_short_circuits_on_run() {
+        let Some(host) = super::host() else { return };
+        let list = host.new_list().unwrap();
+        {
+            let mut deferred = list.deferred();
+            deferred.copies.push(super::Step::Copy(0x5000, 0x1000, 0x400));
+            deferred.copies.push(super::Step::Fill(0x9000, 0x1400, 0x200, None));
+            deferred.copies.push(super::Step::Host(Box::new(|| {}), (0x2000, 0x2200)));
+            deferred.copies.push(super::Step::Plane((0x2200, 0x200), Box::new(|| {})));
+        }
+        let (reads, writes, arbitrary) = super::collect_cpu_accesses(&[&list], None);
+        assert!(!arbitrary);
+        assert_eq!(reads, vec![(0x1000, 0x1600), (0x2000, 0x2400)]);
+        assert_eq!(writes, vec![(0x5000, 0x5400)]);
+
+        let with_run = host.new_list().unwrap();
+        with_run.deferred().copies.push(super::Step::Run(Box::new(|| {})));
+        let (reads, writes, arbitrary) = super::collect_cpu_accesses(&[&list, &with_run], None);
+        assert!(arbitrary);
+        assert!(reads.is_empty());
+        assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn warp_multiflight_inplace_late_wait_hazards() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::core::{Interface, s};
+        use windows_sys::Win32::System::Memory as mem;
+
+        const K64: usize = 64 << 10;
+        const SIZE: usize = 4 * K64;
+
+        // SAFETY (the whole test): self-contained section, views, queue, lists, fence, and shader.
+        unsafe {
+            let section = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, SIZE);
+            assert!(!view.Value.is_null());
+            let base = view.Value as usize;
+            crate::inplace::title_memory_section(section as usize, SIZE as u64, true);
+            crate::inplace::title_memory_view(base, SIZE, section as usize, 0);
+
+            let placed_write = crate::inplace::place_section(&device, base as u64, K64 as u64).unwrap();
+            let placed_read = crate::inplace::place_section(&device, (base + K64) as u64, K64 as u64).unwrap();
+            let placed_disjoint = crate::inplace::place_section(&device, (base + 2 * K64) as u64, K64 as u64).unwrap();
+
+            // Flight 1 shader: reads u1[0] and stores u1[0] + 100 into u0[0].
+            const SRC: &str = "#define RS \"UAV(u0), UAV(u1)\"\nRWByteAddressBuffer dst : register(u0);\nRWByteAddressBuffer src : register(u1);\n[RootSignature(RS)]\n[numthreads(1,1,1)]\nvoid main() { dst.Store(0, src.Load(0) + 100); }\n";
+            let mut code: Option<ID3DBlob> = None;
+            D3DCompile(SRC.as_ptr().cast(), SRC.len(), s!("late_hazard"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None).unwrap();
+            let code = code.unwrap();
+            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).unwrap();
+            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                ..Default::default()
+            }).unwrap();
+
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            }).unwrap();
+            let alloc1: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list1: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc1, None).unwrap();
+            let alloc2: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list2: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc2, None).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+
+            // Seed input at base + K64 = 323, output at base = 0.
+            (base as *mut u32).write_volatile(0);
+            ((base + K64) as *mut u32).write_volatile(323);
+
+            // Submit Flight 1 (fence = 1): reads [base+K64..base+K64+4], writes [base..base+4].
+            list1.SetComputeRootSignature(&root);
+            list1.SetPipelineState(&pso);
+            list1.SetComputeRootUnorderedAccessView(0, placed_write.gpu);
+            list1.SetComputeRootUnorderedAccessView(1, placed_read.gpu);
+            list1.Dispatch(1, 1, 1);
+            list1.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list1.cast().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+
+            // Submit Flight 2 (fence = 2): writes disjoint [base+2*K64..base+2*K64+4].
+            ((base + 3 * K64) as *mut u32).write_volatile(77);
+            list2.SetComputeRootSignature(&root);
+            list2.SetPipelineState(&pso);
+            list2.SetComputeRootUnorderedAccessView(0, placed_disjoint.gpu);
+            list2.SetComputeRootUnorderedAccessView(1, placed_read.gpu);
+            list2.Dispatch(1, 1, 1);
+            list2.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list2.cast().unwrap())]);
+            queue.Signal(&fence, 2).unwrap();
+
+            let mut hazards = super::InPlaceHazards::default();
+            hazards.record(1, vec![(base, base + 4)], vec![(base + K64, base + K64 + 4)]);
+            hazards.record(2, vec![(base + 2 * K64, base + 2 * K64 + 4)], vec![(base + K64, base + K64 + 4)]);
+
+            // A CPU operation on an unrelated slice [base+3*K64..base+3*K64+4] needs no fence wait.
+            let completed = fence.GetCompletedValue();
+            assert_eq!(hazards.required_fence(completed, &[(base + 3 * K64, base + 3 * K64 + 4)], &[], false), None);
+
+            // A CPU read of Flight 1's output (RAW) requires fence 1.
+            if let Some(req) = hazards.required_fence(completed, &[(base, base + 4)], &[], false) {
+                assert_eq!(req, 1);
+                fence.SetEventOnCompletion(req, event).unwrap();
+                assert_eq!(WaitForSingleObject(event, 10_000).0, 0);
+                hazards.prune(req);
+            }
+            assert_eq!((base as *const u32).read_volatile(), 423);
+
+            // A CPU write to Flight 2's output (WAW) or input (WAR) waits for fence 2.
+            let completed = fence.GetCompletedValue();
+            if let Some(req) = hazards.required_fence(completed, &[], &[(base + 2 * K64, base + 2 * K64 + 4)], false) {
+                assert_eq!(req, 2);
+                fence.SetEventOnCompletion(req, event).unwrap();
+                assert_eq!(WaitForSingleObject(event, 10_000).0, 0);
+                hazards.prune(req);
+            }
+            assert_eq!(((base + 2 * K64) as *const u32).read_volatile(), 423);
+
+            drop((placed_write, placed_read, placed_disjoint));
+            crate::inplace::views_gone(base, SIZE);
+            crate::inplace::title_memory_section_gone(section as usize);
+            mem::UnmapViewOfFile(view);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
+    }
 }
 
 /// The most host lists in the air before the flights are settled
@@ -3362,8 +3702,134 @@ struct Sent {
     own: Option<card_steps::Taken>,
     /// Title-memory ranges written when its shader textures are copied back.
     texture_back_ranges: Vec<(usize, usize)>,
+    /// In-place title-memory ranges written and read by this submission.
+    inplace_writes: Vec<(usize, usize)>,
+    inplace_reads: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+}
+
+/// An in-flight submission's in-place read/write ranges, keyed by the host
+/// fence value signalled behind it.
+struct InPlaceFlight {
+    fence: u64,
+    writes: Vec<(usize, usize)>,
+    reads: Vec<(usize, usize)>,
+}
+
+/// Fence-based hazard table for in-place buffers under `VICTORY_LATE_WAIT` /
+/// `VICTORY_RELAY`. No snapshots, hashes, or CPU copies: any overlapping CPU
+/// read (RAW) or CPU write (WAW/WAR) simply waits for the conflicting flight's
+/// fence to pass.
+#[derive(Default)]
+struct InPlaceHazards {
+    flights: Vec<InPlaceFlight>,
+}
+
+impl InPlaceHazards {
+    fn is_empty(&self) -> bool {
+        self.flights.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.flights.clear();
+    }
+
+    fn writes_touch(&self, a: usize, b: usize) -> bool {
+        self.flights.iter().any(|f| touches(&f.writes, a, b))
+    }
+
+    fn prune(&mut self, completed_fence: u64) {
+        self.flights.retain(|f| f.fence > completed_fence);
+    }
+
+    fn record(
+        &mut self,
+        fence: u64,
+        mut writes: Vec<(usize, usize)>,
+        mut reads: Vec<(usize, usize)>,
+    ) {
+        if writes.windows(2).any(|w| w[0].1 >= w[1].0) {
+            join_ranges(&mut writes, []);
+        }
+        if reads.windows(2).any(|w| w[0].1 >= w[1].0) {
+            join_ranges(&mut reads, []);
+        }
+        if writes.is_empty() && reads.is_empty() {
+            return;
+        }
+        self.flights.push(InPlaceFlight {
+            fence,
+            writes,
+            reads,
+        });
+    }
+
+    /// Returns the highest fence among active (`fence > completed_fence`) in-place
+    /// flights that conflict with `cpu_reads`, `cpu_writes`, or `arbitrary_run`.
+    /// Scans newest-to-oldest and returns on the first conflicting flight.
+    fn required_fence(
+        &self,
+        completed_fence: u64,
+        cpu_reads: &[(usize, usize)],
+        cpu_writes: &[(usize, usize)],
+        arbitrary_run: bool,
+    ) -> Option<u64> {
+        for flight in self.flights.iter().rev() {
+            if flight.fence <= completed_fence {
+                continue;
+            }
+            let conflicts = arbitrary_run
+                || (!flight.writes.is_empty() && cpu_reads.iter().any(|&(a, b)| touches(&flight.writes, a, b)))
+                || (!cpu_writes.is_empty()
+                    && ((!flight.writes.is_empty() && cpu_writes.iter().any(|&(a, b)| touches(&flight.writes, a, b)))
+                        || (!flight.reads.is_empty() && cpu_writes.iter().any(|&(a, b)| touches(&flight.reads, a, b)))));
+            if conflicts {
+                return Some(flight.fence);
+            }
+        }
+        None
+    }
+}
+
+fn collect_cpu_accesses(runs: &[&HostList], own: Option<&card_steps::Taken>) -> (Vec<(usize, usize)>, Vec<(usize, usize)>, bool) {
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    let mut scan_list = |list: &HostList, check_own: bool| -> bool {
+        for (i, step) in list.deferred().copies.iter().enumerate() {
+            if check_own && matches!(step, Step::Copy(..) | Step::Fill(..)) && own.is_some_and(|o| o.takes(list, i)) {
+                continue;
+            }
+            let access = step.cpu_access();
+            if access.arbitrary {
+                return true;
+            }
+            if let Some(span) = access.read {
+                reads.push(span);
+            }
+            if let Some(span) = access.write {
+                writes.push(span);
+            }
+        }
+        false
+    };
+    for list in runs {
+        if scan_list(list, true) {
+            return (Vec::new(), Vec::new(), true);
+        }
+    }
+    if let Some(o) = own
+        && scan_list(o.list(), false)
+    {
+        return (Vec::new(), Vec::new(), true);
+    }
+    if !reads.is_empty() {
+        join_ranges(&mut reads, []);
+    }
+    if !writes.is_empty() {
+        join_ranges(&mut writes, []);
+    }
+    (reads, writes, false)
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -3392,6 +3858,7 @@ enum Late {
     Signal(usize, u64),
 }
 
+#[cfg_attr(test, derive(Default))]
 struct Line {
     line: Vec<Late>,
     /// The title memory the flights' shaders and texture readbacks may write
@@ -3416,6 +3883,8 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
+    /// Active in-place GPU reads/writes tracked by host fence value.
+    inplace: InPlaceHazards,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3432,6 +3901,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    inplace: InPlaceHazards { flights: Vec::new() },
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -3474,16 +3944,23 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    ranges.retain(|r| r.0 < r.1);
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    if ranges.len() <= 1 {
+        return;
+    }
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut write = 0usize;
+    for i in 1..ranges.len() {
+        let (from, to) = ranges[i];
+        if from <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(to);
+        } else {
+            write += 1;
+            ranges[write] = (from, to);
         }
     }
-    *ranges = out;
+    ranges.truncate(write + 1);
 }
 
 /// Whether anything is in the air.
@@ -3700,7 +4177,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     // Destinations of copies at their place, if a step reads them.
     let mut placed: Vec<(usize, usize)> = Vec::new();
     for list in runs {
-        for step in &list.deferred().copies {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
             match step {
                 &Step::Copy(dst, src, len) => {
                     if let Some(_read) = copy_blocked(written, dst, src, len) {
@@ -3763,6 +4241,14 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                 Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
             }
         }
+        for &(a, b) in deferred.inplace_reads.iter().chain(&deferred.inplace_writes) {
+            if touches(written, a, b) {
+                if count {
+                    LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
+                }
+                return Some(WHY_READ);
+            }
+        }
     }
     if placed.is_empty() {
         return None;
@@ -3796,7 +4282,8 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
     for list in runs {
-        for step in &list.deferred().copies {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
             if let Step::Refresh(shadow, address, len) = step {
                 let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
                     shadow.writes_pending().then(|| {
@@ -3866,14 +4353,47 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     let ahead: Vec<&HostList> = ahead.collect();
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
+    let mut inplace_written = Vec::new();
+    let mut inplace_read = Vec::new();
     for list in &ahead {
         let deferred = list.deferred();
+        if !deferred.inplace_writes.is_empty() {
+            inplace_written.extend(deferred.inplace_writes.iter().copied());
+            written.extend(deferred.inplace_writes.iter().copied());
+        }
+        if !deferred.inplace_reads.is_empty() {
+            inplace_read.extend(deferred.inplace_reads.iter().copied());
+        }
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    if blocked_by(&joined, next, false).is_some() {
+        return false;
+    }
+    if !inplace_written.is_empty() || !inplace_read.is_empty() {
+        if !inplace_written.is_empty() {
+            join_ranges(&mut inplace_written, []);
+        }
+        if !inplace_read.is_empty() {
+            join_ranges(&mut inplace_read, []);
+        }
+        for list in next {
+            for step in &list.deferred().copies {
+                let access = step.cpu_access();
+                if access.arbitrary
+                    || access.read.is_some_and(|(a, b)| touches(&inplace_written, a, b))
+                    || access
+                        .write
+                        .is_some_and(|(a, b)| touches(&inplace_written, a, b) || touches(&inplace_read, a, b))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -3945,35 +4465,38 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
 
 /// [`late_met`] without a wait for the card; `None`: it has to be waited for.
 pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
+    let line = line();
+    late_met_known_in(&line, wait)
+}
+
+fn late_met_known_in(line: &Line, wait: &crate::list::ValueWait) -> Option<bool> {
     let (address, bytes) = wait.place();
-    {
-        let line = line();
-        if line.line.is_empty() && line.in_hand.is_empty() {
-            return Some(false);
+    if line.line.is_empty() && line.in_hand.is_empty() && line.inplace.is_empty() {
+        return Some(false);
+    }
+    let mut unsure = touches(&line.written, address, address + bytes)
+        || line.inplace.writes_touch(address, address + bytes);
+    // (With the relay: first the writes of flights being landed.)
+    let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
+        Late::Write(at, what, n) => Some((at, what, n)),
+        _ => None,
+    }));
+    for (at, what, n) in writes {
+        if *at >= address + bytes || address >= *at + *n {
+            continue;
         }
-        let mut unsure = touches(&line.written, address, address + bytes);
-        // (With the relay: first the writes of flights being landed.)
-        let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
-            Late::Write(at, what, n) => Some((at, what, n)),
-            _ => None,
-        }));
-        for (at, what, n) in writes {
-            if *at >= address + bytes || address >= *at + *n {
-                continue;
-            }
-            match what {
-                crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
-                    if wait.holds_for(*v) {
-                        LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
-                        return Some(true);
-                    }
+        match what {
+            crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
+                if wait.holds_for(*v) {
+                    LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+                    return Some(true);
                 }
-                _ => unsure = true,
             }
+            _ => unsure = true,
         }
-        if !unsure {
-            return Some(false);
-        }
+    }
+    if !unsure {
+        return Some(false);
     }
     None
 }
@@ -4638,7 +5161,8 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut places: ByCopy<usize> = ByCopy::default();
     let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
     for list in runs {
-        for step in &list.deferred().copies {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
             if let Step::GpuWrite(shadow, address, len) = step {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 if !seen.insert((key, *address, *len)) {
@@ -5818,12 +6342,14 @@ impl Host {
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
+        let mut last_fence = 0;
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    last_fence = last_fence.max(flight.fence);
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
@@ -5868,8 +6394,12 @@ impl Host {
                 landed: kept,
                 in_hand,
                 landing,
+                inplace,
                 ..
             } = &mut *line;
+            if last_fence > 0 {
+                inplace.prune(last_fence);
+            }
             kept.extend(landed);
             in_hand.clear();
             landing.clear();
@@ -6103,7 +6633,7 @@ impl Host {
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, lists: flying, target, inplace, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -6113,6 +6643,7 @@ impl Host {
             );
             *flying += order.len();
             *target = *submitted;
+            inplace.record(*target, sent.inplace_writes, sent.inplace_reads);
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
@@ -6158,7 +6689,7 @@ impl Host {
         let number = sent.number;
         {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, lists: flying, target, inplace, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -6168,6 +6699,7 @@ impl Host {
             );
             *flying += 1;
             *target = *submitted;
+            inplace.record(*target, sent.inplace_writes, sent.inplace_reads);
             items.push(Late::Run(Flight {
                 number,
                 fence: *target,
@@ -6221,6 +6753,7 @@ impl Host {
                 let mut line = line();
                 if line.line.is_empty() {
                     line.settling = false;
+                    line.inplace.clear();
                     break;
                 }
                 line.settling = true;
@@ -6415,17 +6948,51 @@ impl Host {
         stage.next("submit: waiting for flights it reads from");
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
-        } else if own.is_none()
-            && let Some(why) = late_blocked(runs)
-        {
-            if relay_exact() && why == WHY_READ {
-                // Only until the flights that may write what is read have
-                // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| {
-                    blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
-                });
+        } else {
+            if own.is_none()
+                && let Some(why) = late_blocked(runs)
+            {
+                if relay_exact() && why == WHY_READ {
+                    // Only until the flights that may write what is read have
+                    // landed: their copy-back's end, not the card's other work.
+                    relay_wait(why, |line| {
+                        blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
+                    });
+                } else {
+                    self.settle(&mut submitted, why);
+                }
+            }
+            // Fence/generation hazard check for in-place buffers: waits only
+            // for the specific conflicting flight fence (if not already past).
+            // SAFETY: plain query on our fence.
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            if completed == u64::MAX {
+                fail(format_args!("host fence reported device removal"));
+            }
+            let has_active = {
+                let mut l = line();
+                l.inplace.prune(completed);
+                !l.inplace.is_empty()
+            };
+            let req_fence = if has_active {
+                let (cpu_reads, cpu_writes, arbitrary_run) = collect_cpu_accesses(runs, own.as_ref());
+                line().inplace.required_fence(completed, &cpu_reads, &cpu_writes, arbitrary_run)
             } else {
-                self.settle(&mut submitted, why);
+                None
+            };
+            if let Some(req) = req_fence {
+                let waiting = std::time::Instant::now();
+                let was_working = working(false);
+                // SAFETY: `self.fence` and `self.event` are protected by `self.submitted`.
+                unsafe { wait_host_fence(&self.fence, req, self.event, "in-place hazard") };
+                stood(waiting);
+                working(was_working);
+                let us = waiting.elapsed().as_micros() as u64;
+                LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
+                LATE_STATS[WHY_READ].fetch_add(1, Ordering::Relaxed);
+                LATE_WAITED[WHY_READ].fetch_add(us, Ordering::Relaxed);
+                SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+                line().inplace.prune(req);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -6660,9 +7227,16 @@ impl Host {
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
+            let mut inplace_writes = Vec::new();
+            let mut inplace_reads = Vec::new();
             for list in runs {
-                texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
+                let deferred = list.deferred();
+                texture_back_ranges.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+                inplace_writes.extend_from_slice(&deferred.inplace_writes);
+                inplace_reads.extend_from_slice(&deferred.inplace_reads);
             }
+            join_ranges(&mut inplace_writes, []);
+            join_ranges(&mut inplace_reads, []);
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
@@ -6674,6 +7248,8 @@ impl Host {
                 back,
                 own,
                 texture_back_ranges,
+                inplace_writes,
+                inplace_reads,
                 writes,
             };
             working(was_working);
@@ -7128,6 +7704,35 @@ impl Host {
     }
 }
 
+fn record_in_place_span(deferred: &mut Deferred, address: usize, len: usize, write: bool) {
+    if len == 0 {
+        return;
+    }
+    let span = (address, address.saturating_add(len));
+    if write {
+        if deferred.inplace_writes_set.insert(span) {
+            deferred.inplace_writes.push(span);
+        }
+    } else if deferred.inplace_reads_set.insert(span) {
+        deferred.inplace_reads.push(span);
+    }
+}
+
+fn record_in_place_access(
+    deferred: &mut Deferred,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    range: Option<(usize, usize)>,
+    write: bool,
+) {
+    let key = std::sync::Arc::as_ptr(shadow) as usize;
+    if deferred.inplace_kept.insert(key) {
+        deferred.inplace_shadows.push(shadow.clone());
+    }
+    if let Some((address, len)) = range {
+        record_in_place_span(deferred, address, len, write);
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -7216,6 +7821,17 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        {
+            let mut deferred = self.deferred();
+            if !deferred.inplace_reads.is_empty() {
+                join_ranges(&mut deferred.inplace_reads, []);
+                deferred.inplace_reads_set.clear();
+            }
+            if !deferred.inplace_writes.is_empty() {
+                join_ranges(&mut deferred.inplace_writes, []);
+                deferred.inplace_writes_set.clear();
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -7248,11 +7864,23 @@ impl HostList {
             return;
         };
         let found = coming.wait();
+        let is_late = late();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        let mut steps = Vec::with_capacity(found.len());
+        for (shadow, from, to, uav) in found {
+            if shadow.in_place() {
+                let len = to.saturating_sub(from);
+                let range = is_late.then_some((from as usize, len as usize));
+                record_in_place_access(&mut deferred, &shadow, range, false);
+                if uav {
+                    record_in_place_access(&mut deferred, &shadow, range, true);
+                }
+            } else {
+                steps.push(Step::Refresh(shadow, from as usize, to.saturating_sub(from) as usize));
+            }
+        }
+        deferred.copies.splice(at..at, steps);
     }
 
     /// Only after the list's last submission finished (every one is waited
@@ -7935,6 +8563,33 @@ impl HostList {
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }
+    }
+
+    /// Keeps an in-place `Shadow` (and its backing resource/heap) alive until
+    /// this list is reset, and optionally records an in-place GPU read/write
+    /// of `[address, address + len)` for fence hazard tracking under one lock.
+    pub(crate) fn keep_in_place_access(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        range: Option<(usize, usize)>,
+        write: bool,
+    ) {
+        let mut deferred = self.deferred();
+        record_in_place_access(&mut deferred, shadow, range, write);
+    }
+
+    /// Records an in-place GPU read of `[address, address + len)` for
+    /// fence hazard tracking under `VICTORY_LATE_WAIT`.
+    #[cfg(test)]
+    pub(crate) fn defer_in_place_read(&self, address: usize, len: usize) {
+        record_in_place_span(&mut self.deferred(), address, len, false);
+    }
+
+    /// Records an in-place GPU write of `[address, address + len)` for
+    /// fence hazard tracking under `VICTORY_LATE_WAIT`.
+    #[cfg(test)]
+    pub(crate) fn defer_in_place_write(&self, address: usize, len: usize) {
+        record_in_place_span(&mut self.deferred(), address, len, true);
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
