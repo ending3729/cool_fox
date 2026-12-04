@@ -397,15 +397,37 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-/// Pages of physical-page sections committed so far (all of them under
-/// Wine, where sections are committed whole). Windows charges them to the
-/// system commit limit but not to the process's private bytes
+/// Pages of physical-page sections committed so far. Windows charges them to
+/// the system commit limit but not to the process's private bytes
 /// (`PagefileUsage`), so the title's own figure misses them.
-// shortcut: never lowered; sections are not decommitted, and a freed
-// section's pages stay committed while views of it remain. Pages committed
-// only by `View::map` (`VICTORY_SECTION_WINDOW=0`, or no kept view) set no
-// bit and are missed; set the bit there if that path matters.
 static POOL_COMMITTED: AtomicU64 = AtomicU64::new(0);
+
+/// Default chunk size in MiB for large physical-page pools (`VICTORY_XMEM_CHUNK_MB`).
+const DEFAULT_CHUNK_MB: usize = 64;
+
+/// Pools up to this size stay one chunk by default so 32-bit heaps (e.g., 185 MiB)
+/// remain a single contiguous section for `arrange()` and `port.rs`.
+const SINGLE_CHUNK_MAX_BYTES: usize = 256 * MIB;
+
+fn configured_chunk_mb() -> Option<usize> {
+    static MB: LazyLock<Option<usize>> = LazyLock::new(|| {
+        std::env::var("VICTORY_XMEM_CHUNK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&mb| mb > 0)
+    });
+    *MB
+}
+
+fn chunk_pages_for(total_pages: usize) -> usize {
+    if let Some(mb) = configured_chunk_mb() {
+        return mb.saturating_mul(MIB / PAGE).max(1).min(total_pages.max(1));
+    }
+    if total_pages.saturating_mul(PAGE) <= SINGLE_CHUNK_MAX_BYTES {
+        return total_pages.max(1);
+    }
+    (DEFAULT_CHUNK_MB * MIB / PAGE).max(1)
+}
 
 /// Whether `fetch_or(bit)` returning `prev` set the bit (racing workers
 /// count each page once).
@@ -413,10 +435,17 @@ fn newly_set(prev: u64, bit: u64) -> bool {
     prev & bit == 0
 }
 
-/// Sets a page's committed bit, counting it in [`POOL_COMMITTED`] if new.
-fn mark_committed(word: &AtomicU64, bit: u64) {
-    if newly_set(word.fetch_or(bit, Ordering::AcqRel), bit) && !on_wine() {
+/// Sets a page's committed bit, counting it in [`POOL_COMMITTED`] and
+/// `section_committed` if new and demand-committed (`section_committed` is `Some`).
+fn mark_committed(word: &AtomicU64, bit: u64, section_committed: Option<&AtomicU64>) {
+    if word.load(Ordering::Relaxed) & bit != 0 {
+        return;
+    }
+    if newly_set(word.fetch_or(bit, Ordering::AcqRel), bit)
+        && let Some(count) = section_committed
+    {
         POOL_COMMITTED.fetch_add(1, Ordering::Relaxed);
+        count.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -425,13 +454,11 @@ fn pool_fits(headroom: u64, size: u64) -> bool {
     size <= headroom
 }
 
-/// Logs the commit a new section may need against the system commit limit:
-/// its pages are committed as touched, never decommitted, and do not show
-/// in private bytes, so a small pagefile can run out midway. Under Wine the
-/// section is committed whole and counted at once.
-fn note_pool_commit(size: usize) {
+/// Logs a physical-page pool's virtual size against the system commit limit.
+/// Chunks are demand-committed (`SEC_COMMIT`) when first mapped or written, and
+/// reclaimed when their slices are freed and unmapped.
+fn note_pool_commit(size: usize, chunk_pages: usize) {
     if on_wine() {
-        POOL_COMMITTED.fetch_add((size / PAGE) as u64, Ordering::Relaxed);
         return;
     }
     let mut info = PERFORMANCE_INFORMATION {
@@ -444,17 +471,22 @@ fn note_pool_commit(size: usize) {
     }
     let limit = (info.CommitLimit * info.PageSize) as u64;
     let headroom = limit.saturating_sub((info.CommitTotal * info.PageSize) as u64);
-    let (pool_mb, limit_mb, headroom_mb) = (size as u64 >> 20, limit >> 20, headroom >> 20);
+    let (pool_mb, chunk_mb, limit_mb, headroom_mb) = (
+        size as u64 >> 20,
+        (chunk_pages * PAGE) as u64 >> 20,
+        limit >> 20,
+        headroom >> 20,
+    );
     if pool_fits(headroom, size as u64) {
-        tracing::info!(pool_mb, limit_mb, headroom_mb, "physical page pool against the commit limit");
+        tracing::info!(pool_mb, chunk_mb, limit_mb, headroom_mb, "physical page pool against the commit limit");
     } else {
         tracing::warn!(
             pool_mb,
+            chunk_mb,
             limit_mb,
             headroom_mb,
-            "physical page pool larger than the commit headroom: it is committed as the title \
-             touches it and is not counted in private bytes, so the Windows paging file may \
-             need enlarging"
+            "physical page pool larger than current commit headroom: chunks are demand-committed \
+             as touched and reclaimed on free"
         );
     }
 }
@@ -462,11 +494,102 @@ fn note_pool_commit(size: usize) {
 struct Section {
     handle: HANDLE,
     pages: usize,
+    /// True when created with `SEC_COMMIT` (all pages committed upfront in the section).
+    committed_whole: bool,
+    /// Pages committed dynamically (only used when `!committed_whole`).
+    committed_pages: AtomicU64,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: std::sync::OnceLock<usize>,
-    /// A bit per page: committed, as far as [`Section::window`] asked.
+    /// A bit per page: touched/mapped (or committed for `SEC_RESERVE` fallback).
     committed: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+/// A demand-allocated chunk of a physical-page pool. Materializes its
+/// `SEC_COMMIT` section (with `SEC_RESERVE` fallback on commit pressure) on first use.
+struct Chunk {
+    pages: usize,
+    section: std::sync::OnceLock<Option<Arc<Section>>>,
+}
+
+impl Chunk {
+    fn new(pages: usize) -> Arc<Chunk> {
+        Arc::new(Chunk {
+            pages,
+            section: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn section(&self) -> Option<&Arc<Section>> {
+        self.section
+            .get_or_init(|| {
+                let size = self.pages * PAGE;
+                // SAFETY: plain section creation; try SEC_COMMIT first so D3D12
+                // OpenExistingHeapFromFileMapping can open the chunk zero-copy,
+                // falling back to SEC_RESERVE if commit headroom is exhausted.
+                let (mut handle, mut committed_whole) = unsafe {
+                    (
+                        CreateFileMappingW(
+                            INVALID_HANDLE_VALUE,
+                            std::ptr::null(),
+                            PAGE_READWRITE | SEC_COMMIT,
+                            (size as u64 >> 32) as u32,
+                            size as u32,
+                            std::ptr::null(),
+                        ),
+                        true,
+                    )
+                };
+                if handle.is_null() && !on_wine() {
+                    let error = std::io::Error::last_os_error();
+                    tracing::warn!(
+                        pages = self.pages,
+                        mb = size >> 20,
+                        %error,
+                        "chunk SEC_COMMIT failed; falling back to SEC_RESERVE"
+                    );
+                    // SAFETY: plain section creation fallback.
+                    handle = unsafe {
+                        CreateFileMappingW(
+                            INVALID_HANDLE_VALUE,
+                            std::ptr::null(),
+                            PAGE_READWRITE | SEC_RESERVE,
+                            (size as u64 >> 32) as u32,
+                            size as u32,
+                            std::ptr::null(),
+                        )
+                    };
+                    committed_whole = false;
+                }
+                if handle.is_null() {
+                    let error = std::io::Error::last_os_error();
+                    tracing::warn!(pages = self.pages, %error, "physical page chunk allocation failed");
+                    return None;
+                }
+                victory_gpu::title_memory_section(handle as usize, size as u64, committed_whole);
+                if committed_whole {
+                    POOL_COMMITTED.fetch_add(self.pages as u64, Ordering::Relaxed);
+                }
+                Some(Arc::new(Section {
+                    handle,
+                    pages: self.pages,
+                    committed_whole,
+                    committed_pages: AtomicU64::new(0),
+                    window: std::sync::OnceLock::new(),
+                    committed: (0..self.pages.div_ceil(64))
+                        .map(|_| std::sync::atomic::AtomicU64::new(0))
+                        .collect(),
+                }))
+            })
+            .as_ref()
+    }
+
+    fn is_fresh(&self, index: usize) -> bool {
+        let Some(Some(section)) = self.section.get() else {
+            return true;
+        };
+        section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0
+    }
 }
 
 impl Section {
@@ -495,6 +618,12 @@ impl Section {
         if base == 0 {
             return None;
         }
+        if self.committed_whole || on_wine() {
+            for p in index..index + n {
+                mark_committed(&self.committed[p / 64], 1 << (p % 64), None);
+            }
+            return Some(base + index * PAGE);
+        }
         let missing = |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 == 0;
         let mut page = index;
         while page < index + n {
@@ -510,7 +639,11 @@ impl Section {
                 return None;
             }
             for p in page..page + run {
-                mark_committed(&self.committed[p / 64], 1 << (p % 64));
+                mark_committed(
+                    &self.committed[p / 64],
+                    1 << (p % 64),
+                    Some(&self.committed_pages),
+                );
             }
             page += run;
         }
@@ -525,6 +658,13 @@ impl Section {
         use std::sync::atomic::Ordering;
         let pages = index..(index + len / PAGE).min(self.pages);
         let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
+        if self.committed_whole || on_wine() {
+            for p in pages {
+                let (word, bit) = bit(p);
+                mark_committed(word, bit, None);
+            }
+            return true;
+        }
         let done = || {
             pages.clone().all(|p| {
                 let (word, bit) = bit(p);
@@ -539,7 +679,7 @@ impl Section {
         }
         for p in pages {
             let (word, bit) = bit(p);
-            mark_committed(word, bit);
+            mark_committed(word, bit, Some(&self.committed_pages));
         }
         true
     }
@@ -563,18 +703,32 @@ impl Drop for Section {
                 })
             };
         }
+        let reclaimed = if self.committed_whole {
+            self.pages as u64
+        } else {
+            self.committed_pages.load(Ordering::Relaxed)
+        };
+        if reclaimed > 0 {
+            POOL_COMMITTED.fetch_sub(reclaimed, Ordering::Relaxed);
+        }
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
     }
 }
 
-/// Where a page lives, or what a view starts with: a section and a page
+/// Where a page lives, or what a view starts with: a chunk and a page
 /// index in it.
 #[derive(Clone)]
 struct Slice {
-    section: Arc<Section>,
+    chunk: Arc<Chunk>,
     index: usize,
+}
+
+impl Slice {
+    fn section(&self) -> Option<&Arc<Section>> {
+        self.chunk.section()
+    }
 }
 
 #[derive(Default)]
@@ -595,7 +749,7 @@ impl Physical {
             .filter(|(base, (size, _))| at < *base + size)
             .map(|(base, (_, s))| Slice {
                 index: s.index + (at - base) / PAGE,
-                section: s.section.clone(),
+                chunk: s.chunk.clone(),
             })
     }
 }
@@ -629,13 +783,13 @@ fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
 
 impl Shown {
     fn note(&mut self, base: usize, len: usize, slice: &Slice) {
-        let section = Arc::as_ptr(&slice.section) as usize;
+        let chunk = Arc::as_ptr(&slice.chunk) as usize;
         if len / PAGE > SHORT {
-            self.long.push((base, len, section, slice.index));
+            self.long.push((base, len, chunk, slice.index));
             return;
         }
         for k in 0..len / PAGE {
-            self.pages.entry((section, slice.index + k)).or_default().push(base + k * PAGE);
+            self.pages.entry((chunk, slice.index + k)).or_default().push(base + k * PAGE);
         }
     }
 
@@ -644,9 +798,9 @@ impl Shown {
             self.long.retain(|view| view.0 != base);
             return;
         }
-        let section = Arc::as_ptr(&slice.section) as usize;
+        let chunk = Arc::as_ptr(&slice.chunk) as usize;
         for k in 0..len / PAGE {
-            let key = (section, slice.index + k);
+            let key = (chunk, slice.index + k);
             if let Some(at) = self.pages.get_mut(&key) {
                 at.retain(|&at| at != base + k * PAGE);
                 if at.is_empty() {
@@ -658,11 +812,11 @@ impl Shown {
 
     /// Where the title sees the page at `slice`: addresses and bytes.
     fn at(&self, slice: &Slice) -> Vec<(usize, usize)> {
-        let section = Arc::as_ptr(&slice.section) as usize;
+        let chunk = Arc::as_ptr(&slice.chunk) as usize;
         let mut out: Vec<(usize, usize)> =
-            self.pages.get(&(section, slice.index)).into_iter().flatten().map(|&at| (at, PAGE)).collect();
+            self.pages.get(&(chunk, slice.index)).into_iter().flatten().map(|&at| (at, PAGE)).collect();
         for &(base, len, of, index) in &self.long {
-            if of == section && (index..index + len / PAGE).contains(&slice.index) {
+            if of == chunk && (index..index + len / PAGE).contains(&slice.index) {
                 out.push((base + (slice.index - index) * PAGE, PAGE));
             }
         }
@@ -706,6 +860,42 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
+fn allocate_physical_with_chunk_pages(flags: u64, n: usize, chunk_pages: usize) -> Option<Vec<usize>> {
+    let size = n.checked_mul(PAGE).filter(|&s| s > 0)?;
+    let chunk_pages = chunk_pages.max(1);
+    let num_chunks = n.div_ceil(chunk_pages);
+    tracing::debug!(
+        n,
+        num_chunks,
+        chunk_pages,
+        flags = format_args!("{flags:#x}"),
+        "XMemAllocatePhysicalPages"
+    );
+    note_pool_commit(size, chunk_pages);
+    let chunks: Vec<Arc<Chunk>> = (0..num_chunks)
+        .map(|c| {
+            let remaining = n - c * chunk_pages;
+            Chunk::new(remaining.min(chunk_pages))
+        })
+        .collect();
+    let mut table = page_table_mut();
+    let first = table.next_page;
+    table.next_page += n * FRAMES;
+    let mut out = Vec::with_capacity(n);
+    for global_index in 0..n {
+        let number = first + global_index * FRAMES;
+        let chunk = chunks[global_index / chunk_pages].clone();
+        let slice = Slice {
+            chunk,
+            index: global_index % chunk_pages,
+        };
+        table.pages.insert(number, slice);
+        out.push(number);
+    }
+    drop(table);
+    Some(out)
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -717,65 +907,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
-        return 0;
-    };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+    let Some(allocated) = allocate_physical_with_chunk_pages(flags, n, chunk_pages_for(n)) else {
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
-    }
-    tracing::debug!(
-        n,
-        flags = format_args!("{flags:#x}"),
-        "XMemAllocatePhysicalPages"
-    );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    note_pool_commit(size);
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
-    let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
-    }
-    // Title memory is touched without our locks: a fault there may wait for
-    // a mapping call, which takes them.
-    drop(table);
-    for index in 0..n {
+    };
+    for (index, number) in allocated.into_iter().enumerate() {
         // SAFETY: the title passes room for `n` page numbers.
-        unsafe { pages.add(index).write(first + index * FRAMES) };
+        unsafe { pages.add(index).write(number) };
     }
     1
 }
@@ -811,11 +950,12 @@ impl View {
     /// Maps `n` slices from `slice` on.
     fn map(slice: &Slice, n: usize) -> Option<View> {
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        let section = slice.section()?;
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
         // SAFETY: slices of a section we own; the view is ours until dropped.
         let at = unsafe {
             MapViewOfFile(
-                slice.section.handle,
+                section.handle,
                 FILE_MAP_WRITE,
                 (offset >> 32) as u32,
                 offset as u32,
@@ -827,7 +967,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !section.committed_whole && !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -866,7 +1006,7 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
         };
         match runs.last_mut() {
             Some((first, n))
-                if Arc::ptr_eq(&first.section, &slice.section)
+                if Arc::ptr_eq(&first.chunk, &slice.chunk)
                     && slice.index == first.index + *n =>
             {
                 *n += 1;
@@ -912,7 +1052,10 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
-        if let Some(at) = slice.section.window(slice.index, *n) {
+        let Some(section) = slice.section() else {
+            return false;
+        };
+        if let Some(at) = section.window(slice.index, *n) {
             // SAFETY: committed bytes of the section's view, which `runs`
             // holds; the title's other uses of them race as on the console.
             unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
@@ -965,8 +1108,9 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
-    let view = match slice.section.window(slice.index, *n) {
-        Some(at) => Window::Kept(at, slice.section.clone()),
+    let section = slice.section()?;
+    let view = match section.window(slice.index, *n) {
+        Some(at) => Window::Kept(at, section.clone()),
         None => Window::Own(View::map(slice, *n)?),
     };
     Some(PageWindow {
@@ -1190,20 +1334,20 @@ fn arrange(base: usize, pages: &[usize]) {
         return;
     };
     let mut table = page_table_mut();
-    let Some(section) = pages.first().and_then(|p| table.pages.get(p)).map(|s| s.section.clone()) else {
+    let Some(chunk) = pages.first().and_then(|p| table.pages.get(p)).map(|s| s.chunk.clone()) else {
         return;
     };
-    if section.pages * PAGE != bytes
-        || !pages.iter().all(|p| table.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)))
+    if chunk.pages * PAGE != bytes
+        || !pages.iter().all(|p| table.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.chunk, &chunk)))
     {
         return;
     }
-    let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
+    let fresh = |index: usize| chunk.is_fresh(index);
     // Which number has which slice of the section.
     let mut owner: HashMap<usize, usize> = table
         .pages
         .iter()
-        .filter(|(_, s)| Arc::ptr_eq(&s.section, &section))
+        .filter(|(_, s)| Arc::ptr_eq(&s.chunk, &chunk))
         .map(|(&number, s)| (s.index, number))
         .collect();
     let mut moved = 0u64;
@@ -1287,13 +1431,13 @@ pub extern "system" fn XMemMapPhysicalPages(
             tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
             return std::ptr::null_mut();
         };
-        // One view per run of consecutive slices of one section.
+        // One view per run of consecutive slices of one chunk.
         let run = 1 + slices[i + 1..]
             .iter()
             .zip(1..)
             .take_while(|&(slice, k)| {
                 slice.as_ref().is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
+                    Arc::ptr_eq(&s.chunk, &first.chunk) && s.index == first.index + k
                 })
             })
             .count();
@@ -1378,14 +1522,14 @@ fn alias_locked(physical: &mut Physical, to: usize, from: usize, len: usize, coa
         if combine {
             while k + bytes < len {
                 let Some(next) = physical.slice_at(from + k + bytes) else { break };
-                if !Arc::ptr_eq(&slice.section, &next.section) || next.index != slice.index + bytes / PAGE {
+                if !Arc::ptr_eq(&slice.chunk, &next.chunk) || next.index != slice.index + bytes / PAGE {
                     break;
                 }
                 bytes += PAGE;
             }
             if bytes > PAGE && !alias_placeholder(physical, to + k, bytes) {
                 for offset in (0..bytes).step_by(PAGE) {
-                    let page = Slice { section: slice.section.clone(), index: slice.index + offset / PAGE };
+                    let page = Slice { chunk: slice.chunk.clone(), index: slice.index + offset / PAGE };
                     if !map(physical, to + k + offset, PAGE, page) { return false; }
                 }
                 k += bytes;
@@ -1516,7 +1660,7 @@ fn consecutive_aliases(ranges: &[(u64, u64, u64)]) -> bool {
                     break;
                 }
                 let Some(next) = consecutive_source(&physical, next_from as usize, next_len as usize) else { break };
-                if !Arc::ptr_eq(&first.section, &next.section) || next.index != first.index + len as usize / PAGE {
+                if !Arc::ptr_eq(&first.chunk, &next.chunk) || next.index != first.index + len as usize / PAGE {
                     break;
                 }
                 len = joined;
@@ -1559,7 +1703,7 @@ fn consecutive_source(physical: &Physical, from: usize, len: usize) -> Option<Sl
     let first = physical.slice_at(from)?;
     for k in (PAGE..len).step_by(PAGE) {
         let next = physical.slice_at(from + k)?;
-        if !Arc::ptr_eq(&first.section, &next.section) || next.index != first.index + k / PAGE {
+        if !Arc::ptr_eq(&first.chunk, &next.chunk) || next.index != first.index + k / PAGE {
             return None;
         }
     }
@@ -1788,10 +1932,14 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     for (op, done) in done {
         match op.slice {
             Some(slice) if done => {
+                let Some(section) = slice.section() else {
+                    ok = false;
+                    continue;
+                };
                 // As in `map`.
                 shown_mut().note(op.at, PAGE, &slice);
                 victory_gpu::title_memory_remapped(op.at, PAGE);
-                victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                victory_gpu::title_memory_view(op.at, PAGE, section.handle as usize, (slice.index * PAGE) as u64);
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
@@ -1926,6 +2074,9 @@ mod pool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    let Some(section_handle) = slice.section().map(|s| s.handle as usize) else {
+        return false;
+    };
     let own = physical.holes.remove(&base) == Some(len) && lean();
     if !show(base, len, &slice, own) {
         return false;
@@ -1937,7 +2088,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
-    victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    victory_gpu::title_memory_view(base, len, section_handle, (slice.index * PAGE) as u64);
     physical.views.insert(base, (len, slice));
     true
 }
@@ -1958,11 +2109,14 @@ fn split(base: usize, len: usize) {
 /// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
 /// long already.
 fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
+    let Some(section) = slice.section() else {
+        return false;
+    };
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
         counted(Call::Map, || unsafe {
             MapViewOfFile3(
-                slice.section.handle,
+                section.handle,
                 GetCurrentProcess(),
                 base as *const c_void,
                 (slice.index * PAGE) as u64,
@@ -1988,7 +2142,7 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
         );
         return false;
     }
-    if !slice.section.commit_shown(slice.index, base, len) {
+    if !section.commit_shown(slice.index, base, len) {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
@@ -3031,5 +3185,73 @@ mod tests {
         assert!(newly_set(word.fetch_or(1 << 5, Ordering::AcqRel), 1 << 5));
         assert!(!newly_set(word.fetch_or(1 << 5, Ordering::AcqRel), 1 << 5));
         assert!(newly_set(word.fetch_or(1 << 6, Ordering::AcqRel), 1 << 6));
+    }
+
+    #[test]
+    fn chunked_pool_defers_commit_and_reclaims_on_free() {
+        assert!(chunk_pages_for(usize::MAX) >= 1);
+        let pages = allocate_physical_with_chunk_pages(0, 12, 4).expect("chunked allocation");
+        assert_eq!(pages.len(), 12);
+
+        let (c0, c1, c2) = {
+            let table = page_table();
+            (
+                table.pages.get(&pages[0]).unwrap().chunk.clone(),
+                table.pages.get(&pages[4]).unwrap().chunk.clone(),
+                table.pages.get(&pages[8]).unwrap().chunk.clone(),
+            )
+        };
+        assert!(!Arc::ptr_eq(&c0, &c1) && !Arc::ptr_eq(&c1, &c2));
+        // Nothing materialized at allocation time: zero upfront commit.
+        assert!(c0.section.get().is_none());
+        assert!(c1.section.get().is_none());
+        assert!(c2.section.get().is_none());
+
+        let va = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            12 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!va.is_null());
+        let at = |k: usize| va.wrapping_byte_add(k * PAGE);
+
+        // Map 2 pages in chunk 0: only chunk 0 materializes (with SEC_COMMIT).
+        assert_eq!(XMemMapPhysicalPages(at(0), 2, pages[0..2].as_ptr()), at(0));
+        let w0 = Arc::downgrade(c0.section.get().and_then(|s| s.as_ref()).expect("chunk 0 materialized"));
+        assert!(w0.upgrade().unwrap().committed_whole);
+        assert!(c1.section.get().is_none(), "untouched chunk 1 stays unmaterialized");
+        assert!(c2.section.get().is_none(), "untouched chunk 2 stays unmaterialized");
+
+        // Map across chunk 0 -> chunk 1 boundary (pages 2..6): two contiguous views, chunk 1 materializes.
+        assert_eq!(XMemMapPhysicalPages(at(2), 4, pages[2..6].as_ptr()), at(2));
+        let w1 = Arc::downgrade(c1.section.get().and_then(|s| s.as_ref()).expect("chunk 1 materialized"));
+        assert!(w1.upgrade().unwrap().committed_whole);
+        assert!(c2.section.get().is_none(), "untouched chunk 2 still stays unmaterialized");
+
+        // Write and read across the chunk boundary.
+        // SAFETY: mapped read-write across pages 2..6.
+        unsafe {
+            at(3).cast::<u32>().write(0x1122_3344);
+            at(4).cast::<u32>().write(0x5566_7788);
+            assert_eq!(at(3).cast::<u32>().read(), 0x1122_3344);
+            assert_eq!(at(4).cast::<u32>().read(), 0x5566_7788);
+        }
+
+        // Free chunk 0's pages while views remain mapped: chunk 0 stays alive until unmapped.
+        assert_eq!(XMemFreePhysicalPages(4, pages[0..4].as_ptr()), 1);
+        drop(c0);
+        assert!(w0.upgrade().is_some(), "mapped view keeps chunk 0 section alive");
+
+        // Unmap chunk 0's virtual range -> chunk 0 section reclaims immediately.
+        assert_eq!(XMemMapPhysicalPages(at(0), 4, std::ptr::null()), at(0));
+        assert!(w0.upgrade().is_none(), "chunk 0 section reclaimed after unmap + free");
+
+        // Unmap chunk 1 and free remaining pages -> chunk 1 reclaims, chunk 2 never materialized.
+        assert_eq!(XMemMapPhysicalPages(at(4), 2, std::ptr::null()), at(4));
+        assert_eq!(XMemFreePhysicalPages(8, pages[4..12].as_ptr()), 1);
+        drop((c1, c2));
+        assert!(w1.upgrade().is_none(), "chunk 1 section reclaimed after unmap + free");
     }
 }
