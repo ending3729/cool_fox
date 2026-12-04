@@ -12,8 +12,9 @@
 
 use super::*;
 
-/// A host copy, and the title memory of it (from, to).
-pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+/// A host copy, the title memory of it (from, to), and whether any bindless
+/// view of it in the heap is unordered access (`ResourceType::Uav`).
+pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64, bool);
 
 /// What is being found, until it is.
 pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);

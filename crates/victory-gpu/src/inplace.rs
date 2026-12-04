@@ -62,36 +62,46 @@ pub(crate) fn probe_level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// `VICTORY_INPLACE`: 0 (unset) off. 1: a window of title memory outside
-/// buffers that lies in private memory committed whole is not copied: a
-/// part of the title's allocation is opened as a host heap and the window
-/// is a buffer placed over it ([`place_for`]). 2: title buffers too,
-/// except the big ones in the card's memory.
+/// `VICTORY_INPLACE`: 0 (unset) off. 1: windows of title memory outside
+/// buffers (both private memory committed whole and contiguous `SEC_COMMIT`
+/// view runs) are placed in-place without copies. 2: small/medium title
+/// buffers (`!big`) too, leaving large buffers in card VRAM for bandwidth.
+/// 3: all contiguous `SEC_COMMIT` view-run title buffers too (including `big`),
+/// eliminating copy/watch/hash overhead across all view buffers.
 ///
-/// What stage 1 covers is private memory (`XMemVirtualAlloc`'s). View
-/// memory (the page pool) is turned down here: its section is made
-/// reserved, which the host refuses, and what a view shows changes when
-/// the title maps pages.
-///
-/// What it assumes, for 2: nothing reads title memory that a submission
-/// not yet run writes through such a buffer. With every submission waited
-/// for (the default) that holds; with `VICTORY_LATE_WAIT` it does not,
-/// since the flights' rules know shader writes only by the ranges copies
-/// declare. Do not combine 2 with late wait.
-///
-/// shortcut: while a window is in place the title cannot decommit, free
-/// or protect its pages (the call fails with error 87; the probe shows
-/// it). The title's heaps are allocated once and kept, and nothing of the
-/// kind was seen; [`title_memory_freeing`] is there for the runtime to
-/// call before such a call once it takes them over.
+/// With `VICTORY_INPLACE_VIEWS=1`, contiguous `SEC_COMMIT` view-run buffers
+/// (`Cover::Run`) are placed in-place even when `VICTORY_INPLACE` is 0 or 2.
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+/// Whether contiguous `SEC_COMMIT` view runs should also place `big`
+/// (`>= card_limits().0`) title buffers in-place (`VICTORY_INPLACE >= 3` or
+/// `VICTORY_INPLACE_VIEWS=1`).
+pub(crate) fn views_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        level() >= 3 || std::env::var_os("VICTORY_INPLACE_VIEWS").is_some_and(|v| v.to_string_lossy().trim() == "1")
+    })
+}
+
+/// Whether contiguous `SEC_COMMIT` view runs (`Cover::Run`) are enabled for
+/// `window` / `big` combinations.
+fn views_enabled(window: bool, big: bool) -> bool {
+    if views_all() {
+        return true;
+    }
+    if window {
+        level() >= 1
+    } else {
+        !big && level() >= 2
+    }
+}
+
 /// The most title memory in place at once, in bytes
-/// (`VICTORY_INPLACE_MB`, 4096): opening locks the pages into the PC's
-/// memory, also those the title never touched.
+/// (`VICTORY_INPLACE_MB`, 4096): opening private memory locks its pages into
+/// the PC's working set, whereas `SEC_COMMIT` section heaps lock none.
 fn most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20)
@@ -99,9 +109,14 @@ fn most() -> u64 {
 
 /// In place now: windows and their bytes, title buffers and their bytes;
 /// then, since the start: asks turned down because the memory is a view
-/// or not private memory committed whole, because the host refused,
-/// because of [`most`]; and what was let go because its memory changed.
+/// hole/scattered/uncommitted or not private memory committed whole, because
+/// the host refused, because of [`most`]; and what was let go because its
+/// memory changed.
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Of [`STATS`], how many windows and buffers are backed by `SEC_COMMIT`
+/// section heaps (`OpenExistingHeapFromFileMapping`), plus total section heaps opened.
+static SECTION_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
@@ -111,6 +126,204 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// True when backed by a `SEC_COMMIT` section heap (`OpenExistingHeapFromFileMapping`).
+    pub(crate) section_backed: bool,
+}
+
+/// Cached `ID3D12Heap` per `(device.as_raw(), section_handle, generation)` for
+/// `SEC_COMMIT` sections opened via `OpenExistingHeapFromFileMapping`.
+static SECTION_HEAPS: std::sync::Mutex<Option<std::collections::HashMap<(usize, usize, u64), ID3D12Heap>>> =
+    std::sync::Mutex::new(None);
+
+enum CachedOrDup {
+    Cached(ID3D12Heap),
+    DupHandle(usize),
+}
+
+fn committed_generation_in(v: &Views, section: usize) -> Option<u64> {
+    v.sections
+        .iter()
+        .find(|s| s.handle == section && s.committed)
+        .map(|s| s.generation)
+}
+
+fn evict_section_heaps(section: usize, keep_generation: Option<u64>) {
+    let retired: Vec<ID3D12Heap> = {
+        let mut heaps = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = heaps.as_mut() {
+            let keys: Vec<(usize, usize, u64)> = map
+                .keys()
+                .copied()
+                .filter(|&(_, s, g)| s == section && keep_generation != Some(g))
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    for heap in retired {
+        crate::host::retire_cached(heap);
+    }
+}
+
+/// Number of threads currently inside [`place_for_kind`], from before taking
+/// `VIEWS.read()` until after `STATS[0]`/`STATS[2]` has been incremented.
+/// [`title_memory_freeing`] checks `PLACING` before `STATS` (`SeqCst`) so a
+/// concurrent remap cannot skip `shadow::in_place_let_go()` on the first
+/// placement.
+static PLACING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct PlacingGuard;
+
+impl PlacingGuard {
+    fn enter() -> Self {
+        PLACING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for PlacingGuard {
+    fn drop(&mut self) {
+        PLACING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+enum PlacePolicy {
+    #[cfg(test)]
+    SectionOnly,
+    Gated {
+        views: bool,
+        private: bool,
+    },
+}
+
+enum CoverPlace {
+    Placed(Placed),
+    Skipped,
+    TurnedDown,
+    Refused(windows::core::Error),
+}
+
+/// Resolves `[start, start + len)` under one `VIEWS` read lock: checks
+/// `policy`, dispatches `Cover::None` to `place_part` when `private` is
+/// allowed, or opens/places a contiguous committed `Cover::Run` section heap.
+fn place_with_views(
+    device: &ID3D12Device,
+    start: u64,
+    len: u64,
+    policy: PlacePolicy,
+) -> CoverPlace {
+    let at = start & !(K64 as u64 - 1);
+    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let key_dev = device.as_raw() as usize;
+    let (section, generation, sec_offset, cached_or_dup) = {
+        let v = views();
+        let (section, sec_offset) = match cover_in(&v.views, at as usize, bytes as usize) {
+            Cover::Run(section, sec_offset) => {
+                if matches!(policy, PlacePolicy::Gated { views: false, .. }) {
+                    return CoverPlace::TurnedDown;
+                }
+                (section, sec_offset)
+            }
+            Cover::None => match policy {
+                PlacePolicy::Gated { private: true, .. } => {
+                    drop(v);
+                    return match place_part(device, start, len) {
+                        Ok(placed) => CoverPlace::Placed(placed),
+                        Err(None) => CoverPlace::TurnedDown,
+                        Err(Some(e)) => CoverPlace::Refused(e),
+                    };
+                }
+                PlacePolicy::Gated { private: false, .. } => return CoverPlace::Skipped,
+                #[cfg(test)]
+                PlacePolicy::SectionOnly => return CoverPlace::TurnedDown,
+            },
+            Cover::Holes | Cover::Scattered => return CoverPlace::TurnedDown,
+        };
+        let Some(generation) = committed_generation_in(&v, section) else {
+            return CoverPlace::TurnedDown;
+        };
+        let heaps = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(heap) = heaps.as_ref().and_then(|m| m.get(&(key_dev, section, generation))) {
+            (section, generation, sec_offset, CachedOrDup::Cached(heap.clone()))
+        } else {
+            drop(heaps);
+            let mut dup: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+            // SAFETY: `v` (`VIEWS.read()`) keeps `title_memory_section_gone` from
+            // removing `section` before `xmem` closes it, or `DuplicateHandle`
+            // fails cleanly if the handle is already invalid.
+            let ok = unsafe {
+                let proc = windows_sys::Win32::System::Threading::GetCurrentProcess();
+                windows_sys::Win32::Foundation::DuplicateHandle(
+                    proc,
+                    section as windows_sys::Win32::Foundation::HANDLE,
+                    proc,
+                    &mut dup,
+                    0,
+                    0,
+                    windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if ok == 0 || dup.is_null() {
+                return CoverPlace::TurnedDown;
+            }
+            (section, generation, sec_offset, CachedOrDup::DupHandle(dup as usize))
+        }
+    };
+
+    let heap = match cached_or_dup {
+        CachedOrDup::Cached(heap) => heap,
+        CachedOrDup::DupHandle(dup) => {
+            let opened = open(device, From::Section(dup));
+            // SAFETY: `dup` is an owned duplicate handle created above.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(dup as windows_sys::Win32::Foundation::HANDLE) };
+            let opened = match opened {
+                Ok(heap) => heap,
+                Err(e) => return CoverPlace::Refused(e),
+            };
+            let v = views();
+            if committed_generation_in(&v, section) != Some(generation)
+                || cover_in(&v.views, at as usize, bytes as usize) != Cover::Run(section, sec_offset)
+            {
+                return CoverPlace::TurnedDown;
+            }
+            let mut heaps = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            let map = heaps.get_or_insert_with(Default::default);
+            if let Some(existing) = map.get(&(key_dev, section, generation)) {
+                existing.clone()
+            } else {
+                map.insert((key_dev, section, generation), opened.clone());
+                SECTION_STATS[4].fetch_add(1, Ordering::Relaxed);
+                opened
+            }
+        }
+    };
+    let buffer = match place(device, &heap, sec_offset, bytes) {
+        Ok(buffer) => buffer,
+        Err(e) => return CoverPlace::Refused(e),
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    CoverPlace::Placed(Placed {
+        buffer,
+        heap,
+        gpu,
+        bias: start - at,
+        section_backed: true,
+    })
+}
+
+/// Places a buffer over `[start, start + len)` when covered by a single
+/// contiguous committed section run (`Cover::Run(section, offset)`).
+/// Returns `Err(None)` if not a committed `Cover::Run`, or `Err(Some(err))`
+/// if D3D12 refused.
+#[cfg(test)]
+pub(crate) fn place_section(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
+    match place_with_views(device, start, len, PlacePolicy::SectionOnly) {
+        CoverPlace::Placed(placed) => Ok(placed),
+        CoverPlace::Skipped | CoverPlace::TurnedDown => Err(None),
+        CoverPlace::Refused(e) => Err(Some(e)),
+    }
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -127,19 +340,33 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed {
+        buffer,
+        heap,
+        gpu,
+        bias: start - at,
+        section_backed: false,
+    })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
-/// buffers or a title buffer, if [`level`] asks for it and the memory can
-/// be opened; `None` leaves the caller to make a copy, as before.
+/// buffers or a title buffer, if [`level`] (or `VICTORY_INPLACE_VIEWS`) asks
+/// for it and the memory can be opened; `None` leaves the caller to make a
+/// copy, as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if level() < if window { 1 } else { 2 } {
-        return None;
-    }
-    // View memory: known from the runtime without asking Windows.
-    if cover(start as usize, len as usize) != Cover::None {
-        STATS[4].fetch_add(1, Ordering::Relaxed);
+    place_for_kind(start, len, window, false)
+}
+
+/// Like [`place_for`], allowing `big` (`>= card_limits().0`) title buffers
+/// when they lie in a contiguous `SEC_COMMIT` view run and [`views_all`] is on.
+pub(crate) fn place_for_buffer(start: u64, len: u64, big: bool) -> Option<Placed> {
+    place_for_kind(start, len, false, big)
+}
+
+fn place_for_kind(start: u64, len: u64, window: bool, big: bool) -> Option<Placed> {
+    let want_private = !big && level() >= if window { 1 } else { 2 };
+    let want_views = views_enabled(window, big);
+    if !want_private && !want_views {
         return None;
     }
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
@@ -147,18 +374,32 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         return None;
     }
     let host = crate::host::host()?;
-    match place_part(&host.device, start, len) {
-        Ok(placed) => {
+    let _placing = PlacingGuard::enter();
+    match place_with_views(
+        &host.device,
+        start,
+        len,
+        PlacePolicy::Gated {
+            views: want_views,
+            private: want_private,
+        },
+    ) {
+        CoverPlace::Placed(placed) => {
             let at = if window { 0 } else { 2 };
-            STATS[at].fetch_add(1, Ordering::Relaxed);
+            STATS[at].fetch_add(1, Ordering::SeqCst);
             STATS[at + 1].fetch_add(len, Ordering::Relaxed);
+            if placed.section_backed {
+                SECTION_STATS[at].fetch_add(1, Ordering::Relaxed);
+                SECTION_STATS[at + 1].fetch_add(len, Ordering::Relaxed);
+            }
             Some(placed)
         }
-        Err(None) => {
+        CoverPlace::Skipped => None,
+        CoverPlace::TurnedDown => {
             STATS[4].fetch_add(1, Ordering::Relaxed);
             None
         }
-        Err(Some(e)) => {
+        CoverPlace::Refused(e) => {
             if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "title memory not opened in place: a copy instead");
             }
@@ -176,10 +417,14 @@ pub(crate) fn counted(window: bool, bytes: u64) {
 }
 
 /// What [`place_for`] gave is gone.
-pub(crate) fn gone(window: bool, bytes: u64) {
+pub(crate) fn gone(window: bool, bytes: u64, section_backed: bool) {
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_sub(1, Ordering::Relaxed);
     STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
+    if section_backed {
+        SECTION_STATS[at].fetch_sub(1, Ordering::Relaxed);
+        SECTION_STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
+    }
 }
 
 /// Title memory `[at, at + len)` is about to show something else, or the
@@ -191,14 +436,20 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
-    if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
+    // Load `PLACING` before `STATS` (`SeqCst`): `place_for_kind` increments
+    // `PLACING` before reading `VIEWS` and decrements it after incrementing
+    // `STATS`, so observing `PLACING == 0 && STATS == 0` guarantees no
+    // in-flight placement saw a stale view.
+    if PLACING.load(Ordering::SeqCst) == 0
+        && STATS[0].load(Ordering::SeqCst) + STATS[2].load(Ordering::SeqCst) == 0
+    {
         return;
     }
     let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 
-/// The line of what is in place, every ten seconds while [`level`] is on.
+/// The line of what is in place, every ten seconds while [`level`] or [`views_all`] is on.
 fn say() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
@@ -207,13 +458,19 @@ fn say() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let sec: Vec<u64> = SECTION_STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+        "title memory in place: {} windows {} MB ({} section {} MB), {} title buffers {} MB ({} section {} MB, {} section heaps; no copy, no refresh, no copy-back); \
+         turned down: {} view holes/scattered/uncommitted or non-private, {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
         s[0],
         s[1] >> 20,
+        sec[0],
+        sec[1] >> 20,
         s[2],
         s[3] >> 20,
+        sec[2],
+        sec[3] >> 20,
+        sec[4],
         s[4],
         s[5],
         s[6],
@@ -273,6 +530,13 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 // census needs them to say which view memory is one run of a section (one
 // placed buffer could show it) and which is scattered pages.
 
+struct SectionEntry {
+    handle: usize,
+    bytes: u64,
+    committed: bool,
+    generation: u64,
+}
+
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
@@ -283,8 +547,9 @@ struct Views {
     pages: BTreeMap<(usize, u64), Vec<usize>>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
-    /// Sections by handle: bytes, and whether made committed.
-    sections: Vec<(usize, u64, bool)>,
+    /// Sections by handle: bytes, whether made committed, and monotonic generation.
+    sections: Vec<SectionEntry>,
+    next_generation: u64,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
@@ -297,6 +562,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages: BTreeMap::new(),
     pages_twice: 0,
     sections: Vec::new(),
+    next_generation: 1,
     whole: Vec::new(),
 });
 
@@ -311,22 +577,40 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
-    let mut v = views_mut();
-    v.sections.retain(|s| s.0 != section);
-    // A handle's number given out again: the view was of the section that
-    // had it before (it stays mapped: someone may be writing through it).
-    v.whole.retain(|w| w.0 != section);
-    v.sections.push((section, bytes, committed));
+    let (generation, had_old) = {
+        let mut v = views_mut();
+        let before = v.sections.len();
+        v.sections.retain(|s| s.handle != section);
+        let had_old = v.sections.len() != before;
+        // A handle's number given out again: the view was of the section that
+        // had it before (it stays mapped: someone may be writing through it).
+        v.whole.retain(|w| w.0 != section);
+        let generation = v.next_generation;
+        v.next_generation = v.next_generation.wrapping_add(1).max(1);
+        v.sections.push(SectionEntry {
+            handle: section,
+            bytes,
+            committed,
+            generation,
+        });
+        (generation, had_old)
+    };
+    if had_old {
+        evict_section_heaps(section, Some(generation));
+    }
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
-/// sees is of it any more, and [`beside`]'s view goes.
+/// sees is of it any more, [`beside`]'s view goes, and any cached D3D12
+/// heap for the section is retired so the kernel section can be reclaimed.
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
+        v.sections.retain(|s| s.handle != section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
+    evict_section_heaps(section, None);
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping
@@ -595,7 +879,7 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     let base = match v.whole.iter().find(|w| w.0 == section) {
         Some(w) => w.1,
         None => {
-            let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+            let bytes = v.sections.iter().find(|s| s.handle == section)?.bytes;
             // SAFETY: the whole of a section the runtime made; a view the
             // title sees is of it, so its handle is open.
             let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
@@ -1189,11 +1473,11 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         bytes >> 20,
         big >> 20
     ));
-    for &(_, bytes, committed) in &v.sections {
+    for s in &v.sections {
         lines.push(format!(
             "census, a section of {} MB, {}",
-            bytes >> 20,
-            if committed { "committed: it can be opened as one heap" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
+            s.bytes >> 20,
+            if s.committed { "committed: it can be opened as one heap" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
         ));
     }
     lines
@@ -1263,7 +1547,7 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if level() > 0 {
+    if level() > 0 || views_all() {
         say();
     }
     if probe_level() == 0 {
@@ -1520,6 +1804,252 @@ pub(crate) mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    fn hardware_adapter() -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        // SAFETY: plain DXGI adapter enumeration and D3D12 device creation.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            for i in 0..8 {
+                let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
+                }
+                let mut device: Option<ID3D12Device> = None;
+                if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok() {
+                    return device;
+                }
+            }
+            None
+        }
+    }
+
+    fn verify_section_view_run(device: &ID3D12Device) {
+        const TOTAL: usize = 8 * K64;
+        // SAFETY (the whole helper): synthetic section, placeholders, and views.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let section = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                TOTAL as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            title_memory_section(section as usize, TOTAL as u64, true);
+
+            let hole = mem::VirtualAlloc2(
+                process,
+                std::ptr::null(),
+                TOTAL,
+                mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER,
+                mem::PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+            .cast::<u8>();
+            assert!(!hole.is_null());
+            // Split into two consecutive views: pages 0..3 and 3..8 of the section.
+            assert_ne!(mem::VirtualFree(hole.cast(), 3 * K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER), 0);
+            let v1 = mem::MapViewOfFile3(
+                section,
+                process,
+                hole.cast(),
+                0,
+                3 * K64,
+                mem::MEM_REPLACE_PLACEHOLDER,
+                mem::PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            let v2 = mem::MapViewOfFile3(
+                section,
+                process,
+                hole.add(3 * K64).cast(),
+                (3 * K64) as u64,
+                5 * K64,
+                mem::MEM_REPLACE_PLACEHOLDER,
+                mem::PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert!(!v1.Value.is_null() && !v2.Value.is_null());
+            title_memory_view(v1.Value as usize, 3 * K64, section as usize, 0);
+            title_memory_view(v2.Value as usize, 5 * K64, section as usize, (3 * K64) as u64);
+
+            // Place a buffer spanning both views with an off-page start and length.
+            let start = hole as u64 + K64 as u64 + 0x80;
+            let len = 4 * K64 as u64 + 0x100;
+            let placed = place_section(device, start, len).unwrap_or_else(|e| panic!("section place failed: {e:?}"));
+            assert!(placed.section_backed);
+            assert_eq!(placed.bias, 0x80);
+            let desc = placed.buffer.GetDesc();
+            assert_eq!(desc.Layout, D3D12_TEXTURE_LAYOUT_ROW_MAJOR);
+            assert!(desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER.0 != 0);
+            assert!(desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0);
+
+            // Placing a second buffer in the same section reuses the cached ID3D12Heap.
+            let second = place_section(device, hole as u64 + 6 * K64 as u64, K64 as u64).unwrap();
+            assert_eq!(placed.heap.as_raw(), second.heap.as_raw(), "section heap must be cached and reused");
+            drop(second);
+
+            let mut rig = Rig::new(device).unwrap();
+            fill(start as *mut u8, len as usize, 11);
+            let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
+            assert!(same(start as *const u8, &got), "GPU reads CPU bytes across both views");
+
+            // Compute shader UAV write lands directly in the title's view.
+            (start as *mut [u32; 3]).write([19, 23, 0]);
+            rig.shade(placed.gpu).unwrap();
+            assert_eq!((start as *const [u32; 3]).read()[2], 42);
+
+            // VirtualProtect(PAGE_READONLY) guard on the view does not block GPU writes.
+            let mut old = 0;
+            assert_ne!(mem::VirtualProtect(hole.add(K64).cast(), K64, mem::PAGE_READONLY, &mut old), 0);
+            let pattern: Vec<u8> = (0..K64).map(|i| (i as u8) ^ 0x6b).collect();
+            rig.store(&placed.buffer, 0, &pattern).unwrap();
+            assert!(same(hole.add(K64), &pattern), "GPU write visible under PAGE_READONLY guard");
+            mem::VirtualProtect(hole.add(K64).cast(), K64, mem::PAGE_READWRITE, &mut old);
+
+            // Unmap both title views while `placed` stays alive; GPU writes and a remapped view observes them.
+            views_gone(hole as usize, TOTAL);
+            assert_ne!(mem::UnmapViewOfFile2(process, v1, mem::MEM_PRESERVE_PLACEHOLDER), 0);
+            assert_ne!(mem::UnmapViewOfFile2(process, v2, mem::MEM_PRESERVE_PLACEHOLDER), 0);
+            let updated: Vec<u8> = (0..K64).map(|i| (i as u8) ^ 0x9c).collect();
+            rig.store(&placed.buffer, 0, &updated).unwrap();
+
+            let remapped = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, K64 as u32, K64);
+            assert!(!remapped.Value.is_null());
+            assert!(same(remapped.Value.cast(), &updated), "GPU write survives view unmap and appears in remapped view");
+            mem::UnmapViewOfFile(remapped);
+
+            drop(placed);
+            title_memory_section_gone(section as usize);
+            mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
+            mem::VirtualFree(hole.add(3 * K64).cast(), 0, mem::MEM_RELEASE);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+    }
+
+    #[test]
+    fn warp_section_view_run_reads_writes_across_unmap_remap_and_guards() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        verify_section_view_run(&device);
+        if let Some(hw) = hardware_adapter() {
+            verify_section_view_run(&hw);
+        }
+    }
+
+    /// Synthetic microbenchmark comparing CPU prep + copy/watch/compare vs
+    /// zero-copy in-place `SEC_COMMIT` section placement over 80 MB/frame.
+    /// `cargo test -p victory-gpu --release --lib bench_inplace_vs_copy_watch -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_inplace_vs_copy_watch() {
+        const FRAMES: usize = 16;
+        const BUFS_PER_FRAME: usize = 40;
+        const BUF_BYTES: usize = 2 << 20; // 80 MB/frame total (matches 77-114 MB/frame workload)
+        const TOTAL_BYTES: usize = BUFS_PER_FRAME * BUF_BYTES;
+        const HASH_BLOCK: usize = K64;
+
+        let Some(device) = hardware_adapter().or_else(warp) else {
+            eprintln!("no D3D12 device available");
+            return;
+        };
+        // SAFETY: self-contained synthetic benchmark buffers and section.
+        unsafe {
+            let section = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                TOTAL_BYTES as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, TOTAL_BYTES);
+            assert!(!view.Value.is_null());
+            let base = view.Value as usize;
+            title_memory_section(section as usize, TOTAL_BYTES as u64, true);
+            title_memory_view(base, TOTAL_BYTES, section as usize, 0);
+
+            let mut shadow_staging = vec![0u8; TOTAL_BYTES];
+            let mut snapshot = vec![0u8; TOTAL_BYTES];
+            let src_pages = std::slice::from_raw_parts_mut(base as *mut u8, TOTAL_BYTES);
+            // Warm up physical pages once.
+            for chunk in src_pages.chunks_exact_mut(4096) {
+                chunk[0] = 1;
+            }
+
+            // 1) Copy + Watch-guard + Snapshot + Compare path (CPU prep wall).
+            let mut old = 0u32;
+            let copy_start = std::time::Instant::now();
+            let mut diff_count = 0usize;
+            for f in 0..FRAMES {
+                for b in 0..BUFS_PER_FRAME {
+                    let off = b * BUF_BYTES;
+                    let ptr = (base + off) as *mut std::ffi::c_void;
+                    // Simulate watch guard toggle + write dirtying + staging copy + snapshot + 64 KiB compare.
+                    assert_ne!(mem::VirtualProtect(ptr, HASH_BLOCK, mem::PAGE_READONLY, &mut old), 0);
+                    assert_ne!(mem::VirtualProtect(ptr, HASH_BLOCK, mem::PAGE_READWRITE, &mut old), 0);
+                    src_pages[off] = (f ^ b) as u8;
+                    std::ptr::copy_nonoverlapping(src_pages.as_ptr().add(off), shadow_staging.as_mut_ptr().add(off), BUF_BYTES);
+                    std::ptr::copy_nonoverlapping(shadow_staging.as_ptr().add(off), snapshot.as_mut_ptr().add(off), BUF_BYTES);
+                    for p in (0..BUF_BYTES).step_by(HASH_BLOCK) {
+                        if shadow_staging[off + p..off + p + HASH_BLOCK] != snapshot[off + p..off + p + HASH_BLOCK] {
+                            diff_count += 1;
+                        }
+                    }
+                }
+            }
+            let copy_elapsed = copy_start.elapsed();
+            let copy_ms_per_frame = copy_elapsed.as_secs_f64() * 1000.0 / FRAMES as f64;
+            let copy_mb_s = (TOTAL_BYTES * FRAMES) as f64 / (1024.0 * 1024.0) / copy_elapsed.as_secs_f64();
+
+            // 2) Zero-copy In-Place section path (`OpenExistingHeapFromFileMapping`).
+            let mut placed_bufs = Vec::with_capacity(BUFS_PER_FRAME);
+            for b in 0..BUFS_PER_FRAME {
+                placed_bufs.push(place_section(&device, (base + b * BUF_BYTES) as u64, BUF_BYTES as u64).unwrap());
+            }
+            let mut rig = Rig::new(&device).unwrap();
+            let inplace_start = std::time::Instant::now();
+            for f in 0..FRAMES {
+                for b in 0..BUFS_PER_FRAME {
+                    let off = b * BUF_BYTES;
+                    src_pages[off] = (f ^ b) as u8;
+                }
+            }
+            // Verify GPU sees the latest write directly in-place on the final frame.
+            let sample = rig.fetch(&placed_bufs[BUFS_PER_FRAME - 1].buffer, 0, 64).unwrap();
+            assert_eq!(sample[0], ((FRAMES - 1) ^ (BUFS_PER_FRAME - 1)) as u8);
+            let inplace_elapsed = inplace_start.elapsed();
+            let inplace_ms_per_frame = inplace_elapsed.as_secs_f64() * 1000.0 / FRAMES as f64;
+            let inplace_mb_s = (TOTAL_BYTES * FRAMES) as f64 / (1024.0 * 1024.0) / inplace_elapsed.as_secs_f64();
+            let saved_ms = (copy_ms_per_frame - inplace_ms_per_frame).max(0.0);
+
+            println!(
+                "bench_inplace_vs_copy_watch ({} MB/frame x {} frames, diffs={}):\n  \
+                 copy+watch+compare: {copy_ms_per_frame:.2} ms/frame ({copy_mb_s:.1} MB/s)\n  \
+                 inplace section:    {inplace_ms_per_frame:.4} ms/frame ({inplace_mb_s:.1} MB/s)\n  \
+                 CPU prep saved:     {saved_ms:.2} ms/frame",
+                TOTAL_BYTES >> 20,
+                FRAMES,
+                diff_count,
+            );
+            assert!(inplace_ms_per_frame < copy_ms_per_frame);
+
+            drop(placed_bufs);
+            views_gone(base, TOTAL_BYTES);
+            title_memory_section_gone(section as usize);
+            mem::UnmapViewOfFile(view);
+            windows_sys::Win32::Foundation::CloseHandle(section);
         }
     }
 }

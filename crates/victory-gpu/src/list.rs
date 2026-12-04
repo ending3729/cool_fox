@@ -2186,6 +2186,16 @@ impl ValueWait {
         (self.address as usize, if self.wide { 8 } else { 4 })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(address: u64, comparison: u32, reference: u64, wide: bool) -> Self {
+        Self {
+            address,
+            comparison,
+            reference,
+            wide,
+        }
+    }
+
     /// Whether the wait is met with `value` at its address (its low half
     /// for a 32-bit wait).
     pub(crate) fn holds_for(&self, value: u64) -> bool {

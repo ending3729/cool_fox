@@ -119,6 +119,8 @@ impl Made {
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
+    pub(crate) in_place_buffers: Mutex<Vec<crate::host::aside::Refresh>>,
+    pub(crate) has_in_place_buffers: std::sync::atomic::AtomicBool,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
@@ -1640,6 +1642,8 @@ impl HostHeap {
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            in_place_buffers: Mutex::default(),
+            has_in_place_buffers: std::sync::atomic::AtomicBool::new(false),
             heap,
             cpu,
             step,
