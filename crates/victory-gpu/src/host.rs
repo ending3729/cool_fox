@@ -555,6 +555,19 @@ pub(crate) fn retire<T: 'static>(object: T) {
         .push_back((started, Retired::Any(Box::new(object))));
 }
 
+/// Drops a cached reference immediately if no GPU submissions have started or
+/// been queued (counting it in `RETIREMENTS[0]`), otherwise retires it behind
+/// active submissions via [`retire`]. Safe only for cache entries where any
+/// recorded-but-unsubmitted command list holds its own strong reference.
+pub(crate) fn retire_cached<T: 'static>(object: T) {
+    if STARTED.load(Ordering::Acquire) == 0 && crate::queue::queued() == 0 {
+        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        drop(object);
+        return;
+    }
+    retire(object);
+}
+
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();
